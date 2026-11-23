@@ -120,6 +120,10 @@ func (c *Config) Route(r *http.Request) (http.Handler, error) {
 	switch {
 	case endpoint == "/v1/messages" && p.Type == "messages":
 		return p.makePassthroughHandler(p.upstreamPath("/v1/messages")), nil
+	case endpoint == "/v1/embeddings" && p.Type == "embeddings":
+		// One OpenAI-shaped body in, one OpenAI-shaped body out: nothing to
+		// convert, only the provider prefix on the model id to strip.
+		return p.makePassthroughHandler(p.upstreamPath("/v1/embeddings")), nil
 	case endpoint == "/v1/messages" && p.Type == "claude-cli":
 		// The CLI speaks Anthropic natively, so the client's own format is the
 		// transport's input: no conversion on either side.
@@ -154,7 +158,7 @@ func (c *Config) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	endpoint := r.URL.Path
 
 	switch endpoint {
-	case "/v1/messages", "/v1/responses", "/v1/chat/completions":
+	case "/v1/messages", "/v1/responses", "/v1/chat/completions", "/v1/embeddings":
 		handler, err := c.Route(r)
 		if err != nil {
 			writeError(w, endpoint, http.StatusBadRequest, err.Error())
@@ -178,6 +182,42 @@ func (c *Config) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Passthrough to copilot handler for /v1/embeddings etc.
 		c.copilotHandler.ServeHTTP(w, r)
 	}
+}
+
+// ServeEmbeddings dispatches POST /v1/embeddings to a provider whose type is
+// "embeddings" when the request's model prefix belongs to one, and hands every
+// other request to fallback — the Copilot embeddings handler, whose behaviour is
+// unchanged.
+//
+// The model id lives in the body, as on every other inference endpoint, so the
+// provider is found the same way Route does it. The body is read only to look at
+// that field and restored before either handler runs: both read the request
+// themselves.
+func (c *Config) ServeEmbeddings(fallback http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUpstreamBody))
+		if err != nil {
+			writeError(w, r.URL.Path, http.StatusRequestEntityTooLarge, "read request body: "+err.Error())
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+
+		var meta struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &meta)
+
+		if p := c.FindProvider(meta.Model); p != nil && p.Type == "embeddings" {
+			c.ServeHTTP(w, r)
+			return
+		}
+		if fallback == nil {
+			writeError(w, r.URL.Path, http.StatusBadRequest, "unknown model: "+meta.Model)
+			return
+		}
+		fallback.ServeHTTP(w, r)
+	})
 }
 
 // makePassthroughHandler creates a reverse proxy handler for the given upstream endpoint.
@@ -873,7 +913,7 @@ func (p *ProviderConfig) setAuthHeader(req *http.Request) error {
 		} else {
 			req.Header.Set("x-api-key", p.APIKey)
 		}
-	case "responses", "chat":
+	case "responses", "chat", "embeddings":
 		req.Header.Set("Authorization", "Bearer "+p.APIKey)
 	case "copilot":
 		slog.Warn("copilot provider reached setAuthHeader — routing bug", "provider", p.ProviderID)

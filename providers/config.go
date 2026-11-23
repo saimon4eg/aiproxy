@@ -22,7 +22,7 @@ type TokenProvider interface {
 type ProviderConfig struct {
 	ProviderID    string `json:"provider_id"`
 	Name          string `json:"name"`
-	Type          string `json:"type"`               // "copilot", "messages", "responses", "chat"
+	Type          string `json:"type"`               // "copilot", "messages", "responses", "chat", "embeddings", "claude-cli"
 	SubType       string `json:"sub_type,omitempty"` // e.g. "deepseek" within "messages"
 	Auth          string `json:"auth"`               // "oauth", "api_key"
 	Enabled       bool   `json:"enabled"`
@@ -298,6 +298,19 @@ func (c *Config) Validate() error {
 			if p.ConvertToResponses {
 				return fmt.Errorf("provider %s: convert_to_responses not supported for type=chat", p.ProviderID)
 			}
+		case "embeddings":
+			// Embedding endpoints have no request format to convert: one POST
+			// body in, one JSON body out. base_url is mandatory because there is
+			// no default host for an OpenAI-compatible embeddings API.
+			if p.ConvertToResponses {
+				return fmt.Errorf("provider %s: convert_to_responses not supported for type=embeddings", p.ProviderID)
+			}
+			if p.ConvertToMessages {
+				return fmt.Errorf("provider %s: convert_to_messages not supported for type=embeddings", p.ProviderID)
+			}
+			if p.BaseURL == "" {
+				return fmt.Errorf("provider %s: base_url is required for type=embeddings", p.ProviderID)
+			}
 		case "claude-cli":
 			// The transport speaks Anthropic natively, so a Responses client is
 			// served by the existing reverse converter, exactly as for a
@@ -320,7 +333,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("provider %s: model_prefix is required for type=claude-cli", p.ProviderID)
 			}
 		default:
-			return fmt.Errorf("provider %s: unknown type %q (must be copilot, messages, responses, chat, or claude-cli)", p.ProviderID, p.Type)
+			return fmt.Errorf("provider %s: unknown type %q (must be copilot, messages, responses, chat, embeddings, or claude-cli)", p.ProviderID, p.Type)
 		}
 	}
 

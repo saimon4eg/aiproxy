@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VERSION: "${AIPROXY_VERSION:-dev}"
     image: aiproxy:local
     container_name: aiproxy
     restart: unless-stopped

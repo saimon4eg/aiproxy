@@ -181,7 +181,7 @@ func FetchModels(ctx context.Context, p ProviderConfig) ([]ModelInfo, error) {
 		case "messages":
 			req.Header.Set("x-api-key", p.APIKey)
 			req.Header.Set("anthropic-version", "2023-06-01")
-		case "responses":
+		case "responses", "chat", "embeddings":
 			req.Header.Set("Authorization", "Bearer "+p.APIKey)
 		}
 	}
@@ -292,6 +292,11 @@ func populateEndpoints(m *ModelInfo, p ProviderConfig) {
 		if p.ConvertToMessages {
 			m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/messages")
 		}
+	case "embeddings":
+		// Embeddings only: the router answers every chat-shaped endpoint on such
+		// a provider with endpoint_not_supported, so the catalog must not claim
+		// them.
+		m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/embeddings")
 	}
 }
 

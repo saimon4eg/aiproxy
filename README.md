@@ -34,7 +34,7 @@ aiproxy — форк [copilot2api](https://github.com/whtsky/copilot2api) (ба�
 | Возможность | Описание |
 |---|---|
 | Мульти-провайдерность | Любое число провайдеров в `providers.json`; роутинг по префиксу модели |
-| Пять типов транспорта | `copilot`, `messages`, `responses`, `chat`, `claude-cli` |
+| Шесть типов транспорта | `copilot`, `messages`, `responses`, `chat`, `embeddings`, `claude-cli` |
 | Конвертация форматов | Anthropic Messages ↔ OpenAI Responses ↔ OpenAI Chat Completions на Go |
 | Агрегированный каталог | `/v1/models` собирает модели всех включённых провайдеров и добавляет префиксы |
 | Три способа авторизации | OAuth device flow (Copilot, OpenAI), нативный логин Claude Code, статический API-ключ |
@@ -122,7 +122,7 @@ docker compose up -d
 | Поле | Обязательное | Описание |
 |---|---|---|
 | `provider_id` | да | Уникальный идентификатор провайдера. Используется в `ByID`, `X-Provider` и в адаптерах (`type[sub_type]`). |
-| `type` | да | Транспорт: `copilot`, `messages`, `responses`, `chat`, `claude-cli`. |
+| `type` | да | Транспорт: `copilot`, `messages`, `responses`, `chat`, `embeddings`, `claude-cli`. |
 | `sub_type` | нет | Подтип для адаптера: ключ регистрации `"type[sub_type]"`, fallback на `"type"`. |
 | `auth` | нет | `oauth` или `api_key`. Отсутствует — считается `api_key`. |
 | `enabled` | да | `true` — провайдер активен. Выключенный провайдер запоминается: запрос на его префикс получает `reason: provider_disabled`, а не `unknown_model`. |
@@ -151,17 +151,50 @@ docker compose up -d
 
 ### Что обслуживает каждый тип
 
-| `type` | `/v1/messages` | `/v1/responses` | `/v1/chat/completions` |
-|---|---|---|---|
-| `copilot` | нативно (Claude) или конвертер (GPT) | нативно (GPT) или конвертер (Claude) | нативно |
-| `messages` | нативно | `convert_to_responses: true` | — |
-| `responses` | `convert_to_messages: true` | нативно | нативно |
-| `chat` | `convert_to_messages: true` | — | нативно |
-| `claude-cli` | нативно (через CLI) | `convert_to_responses: true` | — |
+| `type` | `/v1/messages` | `/v1/responses` | `/v1/chat/completions` | `/v1/embeddings` |
+|---|---|---|---|---|
+| `copilot` | нативно (Claude) или конвертер (GPT) | нативно (GPT) или конвертер (Claude) | нативно | нативно (Copilot) |
+| `messages` | нативно | `convert_to_responses: true` | — | — |
+| `responses` | `convert_to_messages: true` | нативно | нативно | — |
+| `chat` | `convert_to_messages: true` | — | нативно | — |
+| `embeddings` | — | — | — | нативно |
+| `claude-cli` | нативно (через CLI) | `convert_to_responses: true` | — | — |
 
 Неподдерживаемая комбинация — это `400` с `reason: endpoint_not_supported`, а не пустой ответ.
 `/v1/models` показывает у каждой модели набор `supported_endpoints`, собранный из `type` и
 флагов конвертации.
+
+### Embedding-провайдер
+
+`type: "embeddings"` — провайдер, который умеет только векторизацию: запрос уходит на
+`{base_url}{api_prefix}/embeddings` без какой-либо конвертации, ответ возвращается клиенту как
+есть. Обязательны `base_url`, `api_key` и `model_prefix`; `convert_to_responses` /
+`convert_to_messages` для этого типа запрещены и отвергаются при старте.
+
+```jsonc
+{
+  "provider_id": "embed",
+  "name": "Embeddings",
+  "type": "embeddings",
+  "auth": "api_key",
+  "enabled": true,
+  "base_url": "https://api.example.com",
+  "api_key": "sk-...",
+  "model_prefix": "embed",
+  "models": [{ "id": "text-embedding-3-small" }]
+}
+```
+
+```bash
+curl -s localhost:8081/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"embed-text-embedding-3-small","input":"hello"}'
+```
+
+Модель с префиксом `embed-` уходит на upstream как `text-embedding-3-small` — префикс
+срезается, как у остальных типов. Запрос на чат-эндпоинт с моделью embeddings-провайдера
+получает `400 endpoint_not_supported`; вызов `/v1/embeddings` с моделью обычного провайдера
+уходит в Copilot-обработчик, как и раньше.
 
 ## Роутинг моделей
 
@@ -173,6 +206,7 @@ deepseek-v4-pro          → провайдер deepseek (префикс deepsee
 anthropic-api-claude-... → провайдер anthropic-api (префикс срезается, уходит x-api-key)
 claude-sonnet-5-5        → провайдер claude-cli (ID не срезается: CLI ждёт нативное имя)
 zai-msg-glm-5.2          → провайдер zai-coding-msg (base_url + /v1/messages)
+embed-text-embedding-3-small → провайдер embed (base_url + /v1/embeddings, префикс срезается)
 ```
 
 Исключения и уточнения:
@@ -197,7 +231,7 @@ zai-msg-glm-5.2          → провайдер zai-coding-msg (base_url + /v1/m
 | `POST /v1/responses` | OpenAI Responses API |
 | `POST /v1/chat/completions` | OpenAI Chat Completions API |
 | `GET /v1/models` | Агрегированный каталог моделей всех включённых провайдеров |
-| `POST /v1/embeddings` | OpenAI Embeddings (Copilot) |
+| `POST /v1/embeddings` | OpenAI Embeddings: провайдер с `type: "embeddings"` по префиксу модели, иначе Copilot |
 | `GET /v1beta/models`, `/v1beta/models/{model}` | Gemini-совместимый каталог (Copilot) |
 | `GET /usage` | Квота GitHub Copilot (отдельный Copilot-эндпоинт upstream) |
 | `GET /admin/stats` | Сводка из индекса журнала: `?since=7d&group_by=client&by=day&limit=30` |

@@ -97,10 +97,15 @@ http.ServeMux
 | `/v1/responses` | `messages` + `convert_to_responses` | `makeResponsesToAnthropicHandler` | Responses → Anthropic |
 | `/v1/responses` | `claude-cli` + `convert_to_responses` | `makeResponsesToAnthropicHandler` (транспорт — через CLI) | Responses → Anthropic |
 | `/v1/chat/completions` | `responses`, `chat` | `makePassthroughHandler` | — |
+| `/v1/embeddings` | `embeddings` | `makePassthroughHandler` | — |
 
 Любая другая комбинация — `400` с `reason: endpoint_not_supported`. Обработчик, выбранный в
 `Route`, вызывается из `ServeHTTP`, который перед этим добавляет в ответ `X-Provider` и
 `X-Upstream-Model`.
+
+`/v1/embeddings` обслуживается отдельной точкой входа — `Config.ServeEmbeddings(fallback)`:
+модель, чей префикс принадлежит провайдеру с `type: "embeddings"`, идёт в роутер, всё остальное
+передаётся в Copilot-обработчик, поэтому существующий Copilot-путь embeddings не меняется.
 
 Пасс-хендлер работает потоково: стриминговый ответ проксируется построчно с `Flush`, а не
 буферизуется (провайдер вправе держать соединение открытым после терминального события, поэтому
@@ -291,6 +296,7 @@ Writer.Close / Emit                 сериализует сводку в reque
 | `providers/claudecode_*_test.go` | кадры, replay, admission, cachewire на реальных телах CLI, workdir, system-поле, учёт токенов |
 | `providers/passthrough_*_test.go`, `large_body_test.go`, `proxy_no_fallback_test.go` | стриминг, gzip, размеры тела, поведение прокси |
 | `providers/model_aliases_test.go`, `native_anthropic_test.go`, `copilot_responses_native_test.go` | алиасы, роутинг Copilot |
+| `providers/embeddings_test.go` | тип `embeddings`: валидация, развод `/v1/embeddings`, срезание префикса, авторизация, `api_prefix`, отказ на чат-эндпоинтах |
 | `anthropic/*_test.go` | конвертеры: unit, golden по фикстурам `testdata/reference`, отклонения, стрим |
 | `requestlog/*_test.go` | обрезка тел, лимиты, индекс, статистика |
 | `internal/*/*_test.go` | нормализация model id, транспорт, contextTier |

@@ -262,7 +262,7 @@ func main() {
 	mux.Handle("/v1/messages", cfg)
 	mux.Handle("/v1/chat/completions", cfg)
 	mux.Handle("/v1/responses", cfg)
-	mux.Handle("/v1/embeddings", proxyHandler)
+	mux.Handle("/v1/embeddings", cfg.ServeEmbeddings(proxyHandler))
 
 	// Gemini.
 	mux.Handle("/v1beta/models", geminiHandler)

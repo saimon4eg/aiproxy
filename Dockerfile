@@ -1,10 +1,16 @@
 # ── Stage 1: build ──────────────────────────────────────────────────────────
 FROM golang:1.26-alpine AS builder
+
+# Stamped into the binary so `aiproxy --version` reports the release the image
+# was built from instead of "dev". CI passes the git tag; a local compose build
+# passes AIPROXY_VERSION from .env.
+ARG VERSION=dev
+
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /aiproxy .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o /aiproxy .
 
 # ── Stage 2: run ───────────────────────────────────────────────────────────
 # glibc, not musl: Claude Code ships a platform-specific native binary selected
