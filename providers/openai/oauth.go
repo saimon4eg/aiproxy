@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultIssuer     = "https://auth.openai.com"
-	defaultClientID   = "codex-cli"
+	defaultClientID   = "app_EMoamEEZ73f0CkXaXp7hrann"
 	deviceCodeTimeout = 15 * time.Minute
 	defaultInterval   = 5 // seconds between polls
 )
