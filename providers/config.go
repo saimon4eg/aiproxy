@@ -13,16 +13,39 @@ import (
 	"github.com/whtsky/copilot2api/requestlog"
 )
 
+// TypeOpenAICodex is the provider type for an OpenAI subscription (ChatGPT).
+// Such a provider authenticates with the OAuth tokens from auth.openai.com and
+// talks to the Codex gateway at https://chatgpt.com/backend-api/codex, whose
+// endpoints live at the root of base_url (/responses, /models, /images/...)
+// instead of under /v1. api.openai.com does not accept these tokens, so this is
+// deliberately a separate type: a type=responses provider keeps working with a
+// platform API key exactly as before.
+const TypeOpenAICodex = "openai-codex"
+
 // TokenProvider allows a provider to supply OAuth bearer tokens at request time.
 type TokenProvider interface {
 	GetAccessToken() (string, error)
+}
+
+// AccountIDProvider is an optional extension of TokenProvider. A gateway that
+// identifies the caller by the account a token belongs to (OpenAI subscription)
+// exposes that id here, so TokenProvider stays minimal for everybody else.
+type AccountIDProvider interface {
+	GetAccountID() string
+}
+
+// TokenRefresher is an optional extension of TokenProvider. It forces a token
+// refresh and is used when an upstream rejects a token that has not expired by
+// the clock — a revoked or rotated token looks "valid" until it is sent.
+type TokenRefresher interface {
+	RefreshAccessToken() error
 }
 
 // ProviderConfig describes a single provider from providers.json.
 type ProviderConfig struct {
 	ProviderID    string `json:"provider_id"`
 	Name          string `json:"name"`
-	Type          string `json:"type"`               // "copilot", "messages", "responses", "chat", "embeddings", "claude-cli"
+	Type          string `json:"type"`               // "copilot", "messages", "responses", "chat", "embeddings", "claude-cli", "openai-codex"
 	SubType       string `json:"sub_type,omitempty"` // e.g. "deepseek" within "messages"
 	Auth          string `json:"auth"`               // "oauth", "api_key"
 	Enabled       bool   `json:"enabled"`
@@ -42,9 +65,22 @@ type ProviderConfig struct {
 	ModelAliases       map[string]string `json:"model_aliases,omitempty"`
 	ConvertToResponses bool              `json:"convert_to_responses"`
 	ConvertToMessages  bool              `json:"convert_to_messages"`
-	AuthHeader         string            `json:"auth_header,omitempty"`       // "x-api-key" (default) or "bearer"
-	APIPrefix          string            `json:"api_prefix,omitempty"`        // API version prefix, default "/v1"
-	DisableKeepAlive   bool              `json:"disable_keepalive,omitempty"` // disable HTTP keep-alive (workaround for upstream HTTP/2 stream-after-nonstream bug)
+	// ConvertChatToResponses (openai-codex only): serve /v1/chat/completions by
+	// converting the request to a Responses call. The Codex gateway has no chat
+	// endpoint of its own, so a chat client can only reach it this way.
+	ConvertChatToResponses bool `json:"convert_chat_to_responses,omitempty"`
+	// ClientVersion (openai-codex only): the Codex client version reported in
+	// the "version" header and in the catalog's client_version parameter. The
+	// gateway uses it to pick which response schema it serves; empty means the
+	// built-in default.
+	ClientVersion string `json:"client_version,omitempty"`
+	// Originator (openai-codex only): value of the originator header. Defaults
+	// to codex_cli_rs, which is what the official CLI sends; a client's own
+	// originator always wins over this.
+	Originator       string `json:"originator,omitempty"`
+	AuthHeader       string `json:"auth_header,omitempty"`       // "x-api-key" (default) or "bearer"
+	APIPrefix        string `json:"api_prefix,omitempty"`        // API version prefix, default "/v1"
+	DisableKeepAlive bool   `json:"disable_keepalive,omitempty"` // disable HTTP keep-alive (workaround for upstream HTTP/2 stream-after-nonstream bug)
 	// claude_cli only: absolute path to the official Claude Code binary.
 	// Default: CLAUDE_CLI_PATH, then "claude" on PATH, then the usual install dirs.
 	Command string `json:"command,omitempty"`
@@ -63,6 +99,12 @@ type ProviderConfig struct {
 // upstreamPath replaces the standard /v1 prefix with the provider's API prefix.
 // Default is "/v1" — only override for non-standard APIs (e.g. Z.ai uses "/v4").
 func (p *ProviderConfig) upstreamPath(standardPath string) string {
+	// The subscription gateway serves its endpoints at the root of base_url:
+	// /responses, not /v1/responses. Every handler on such a provider goes
+	// through here, so converters reach the right path too.
+	if p.Type == TypeOpenAICodex {
+		return strings.TrimPrefix(standardPath, "/v1")
+	}
 	if p.APIPrefix == "" || p.APIPrefix == "/v1" {
 		return standardPath
 	}
@@ -147,8 +189,9 @@ func (c *Config) SetCopilotAnthropicHandler(h http.Handler) {
 }
 
 // OAuthInitFunc initializes OAuth for a given provider.
-// providerID and proxyHost come from providers.json.
-type OAuthInitFunc func(providerID string, proxyHost string) (TokenProvider, error)
+// providerType comes from providers.json so one implementation can serve every
+// provider of a kind — any openai-codex provider shares the OpenAI credential.
+type OAuthInitFunc func(providerID string, providerType string, proxyHost string) (TokenProvider, error)
 
 // LoadConfig loads provider configuration from a JSON file.
 // Returns error if the file doesn't exist — providers.json is mandatory.
@@ -219,7 +262,7 @@ func (c *Config) InitOAuth(init OAuthInitFunc) {
 		if p.Type == "claude-cli" {
 			continue
 		}
-		tp, err := init(p.ProviderID, p.ProxyHost)
+		tp, err := init(p.ProviderID, p.Type, p.ProxyHost)
 		if err != nil {
 			slog.Warn("oauth init failed", "provider", p.ProviderID, "error", err)
 			continue
@@ -311,6 +354,24 @@ func (c *Config) Validate() error {
 			if p.BaseURL == "" {
 				return fmt.Errorf("provider %s: base_url is required for type=embeddings", p.ProviderID)
 			}
+		case TypeOpenAICodex:
+			// An OpenAI subscription: OAuth only (a platform API key is a
+			// different product and a different billing), gateway base_url by
+			// default, endpoints at the root of base_url.
+			if p.Auth != "oauth" {
+				return fmt.Errorf("provider %s: type=openai-codex requires auth=oauth", p.ProviderID)
+			}
+			if p.ConvertToResponses {
+				return fmt.Errorf("provider %s: convert_to_responses not supported for type=openai-codex (it serves /v1/responses natively)", p.ProviderID)
+			}
+			if p.BaseURL == "" {
+				p.BaseURL = DefaultCodexBaseURL
+			}
+			// upstreamPath owns the path layout for this type, so a non-standard
+			// prefix would be silently ignored.
+			if p.APIPrefix != "" && p.APIPrefix != "/v1" {
+				return fmt.Errorf("provider %s: api_prefix is not supported for type=openai-codex (endpoints live at the root of base_url)", p.ProviderID)
+			}
 		case "claude-cli":
 			// The transport speaks Anthropic natively, so a Responses client is
 			// served by the existing reverse converter, exactly as for a
@@ -333,7 +394,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("provider %s: model_prefix is required for type=claude-cli", p.ProviderID)
 			}
 		default:
-			return fmt.Errorf("provider %s: unknown type %q (must be copilot, messages, responses, chat, embeddings, or claude-cli)", p.ProviderID, p.Type)
+			return fmt.Errorf("provider %s: unknown type %q (must be copilot, messages, responses, chat, embeddings, claude-cli, or openai-codex)", p.ProviderID, p.Type)
 		}
 	}
 

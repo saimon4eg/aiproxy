@@ -239,9 +239,17 @@ func main() {
 		slog.Info("copilot disabled — skipping copilot authentication")
 	}
 
-	go cfg.InitOAuth(func(providerID string, proxyHost string) (providers.TokenProvider, error) {
-		switch providerID {
-		case "openai":
+	go cfg.InitOAuth(func(providerID string, providerType string, proxyHost string) (providers.TokenProvider, error) {
+		switch {
+		case providerType == providers.TypeOpenAICodex:
+			// OpenAI subscription: the same credential serves every openai-codex
+			// provider, whatever its provider_id is.
+			oc := openai.NewConfig(proxyHost)
+			if err := oc.LoadOrAuthenticate(); err != nil {
+				return nil, fmt.Errorf("%s oauth: %w", providerID, err)
+			}
+			return oc, nil
+		case providerID == "openai":
 			oc := openai.NewConfig(proxyHost)
 			if err := oc.LoadOrAuthenticate(); err != nil {
 				return nil, fmt.Errorf("openai oauth: %w", err)
@@ -263,6 +271,10 @@ func main() {
 	mux.Handle("/v1/chat/completions", cfg)
 	mux.Handle("/v1/responses", cfg)
 	mux.Handle("/v1/embeddings", cfg.ServeEmbeddings(proxyHandler))
+	// Images are served only by a provider that has them natively (the OpenAI
+	// subscription gateway); everything else keeps the previous answer.
+	mux.Handle("/v1/images/generations", cfg.ServeImages(nil))
+	mux.Handle("/v1/images/edits", cfg.ServeImages(nil))
 
 	// Gemini.
 	mux.Handle("/v1beta/models", geminiHandler)

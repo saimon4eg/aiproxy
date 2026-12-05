@@ -164,6 +164,11 @@ func FetchModels(ctx context.Context, p ProviderConfig) ([]ModelInfo, error) {
 	}
 
 	modelsURL := p.BaseURL + "/models"
+	if p.Type == TypeOpenAICodex {
+		// The Codex catalog is version-scoped: the gateway picks the schema it
+		// answers with from client_version.
+		modelsURL = p.BaseURL + "/models?client_version=" + p.clientVersion()
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", modelsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for %s: %w", p.ProviderID, err)
@@ -176,6 +181,11 @@ func FetchModels(ctx context.Context, p ProviderConfig) ([]ModelInfo, error) {
 			return nil, fmt.Errorf("provider %s: failed to get access token for models fetch: %w", p.ProviderID, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
+		if p.Type == TypeOpenAICodex {
+			// The catalog is account-scoped, so the identity headers matter
+			// here exactly as they do on inference.
+			p.applyCodexHeaders(req)
+		}
 	} else {
 		switch p.Type {
 		case "messages":
@@ -207,11 +217,24 @@ func FetchModels(ctx context.Context, p ProviderConfig) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("provider %s returned %d", p.ProviderID, resp.StatusCode)
 	}
 
-	// Try to parse as ModelsListResponse first, then as OpenAI format.
-	var list ModelsListResponse
+	// Two catalog shapes share this decoder: the OpenAI /v1/models envelope and
+	// the Codex one the subscription gateway returns under "models".
+	var list struct {
+		Object string              `json:"object"`
+		Data   []ModelInfo         `json:"data"`
+		Models []codexCatalogModel `json:"models"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		// Try OpenAI format: {"object":"list","data":[{"id":"...","object":"model",...}]}
 		return nil, fmt.Errorf("failed to parse models from %s: %w", p.ProviderID, err)
+	}
+	if len(list.Models) > 0 {
+		out := make([]ModelInfo, 0, len(list.Models))
+		for _, m := range list.Models {
+			if info, ok := m.toModelInfo(); ok {
+				out = append(out, info)
+			}
+		}
+		return out, nil
 	}
 
 	return list.Data, nil
@@ -297,6 +320,22 @@ func populateEndpoints(m *ModelInfo, p ProviderConfig) {
 		// a provider with endpoint_not_supported, so the catalog must not claim
 		// them.
 		m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/embeddings")
+	case TypeOpenAICodex:
+		// Native Responses on the subscription gateway. Image models (pinned in
+		// the config, since the Codex catalog lists chat models only) are served
+		// by the gateway's images endpoints instead.
+		if m.Capabilities != nil && m.Capabilities.Type == "image" {
+			m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/images/generations")
+			m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/images/edits")
+			break
+		}
+		m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/responses")
+		if p.ConvertToMessages {
+			m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/messages")
+		}
+		if p.ConvertChatToResponses {
+			m.SupportedEndpoints = appendIfMissing(m.SupportedEndpoints, "/v1/chat/completions")
+		}
 	}
 }
 

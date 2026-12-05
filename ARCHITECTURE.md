@@ -98,6 +98,10 @@ http.ServeMux
 | `/v1/responses` | `claude-cli` + `convert_to_responses` | `makeResponsesToAnthropicHandler` (транспорт — через CLI) | Responses → Anthropic |
 | `/v1/chat/completions` | `responses`, `chat` | `makePassthroughHandler` | — |
 | `/v1/embeddings` | `embeddings` | `makePassthroughHandler` | — |
+| `/v1/responses` | `openai-codex` | `makeCodexResponsesHandler` | — (поток всегда, JSON собирается из него) |
+| `/v1/images/generations`, `/v1/images/edits` | `openai-codex` | `makeCodexImagesHandler` | — |
+| `/v1/messages` | `openai-codex` + `convert_to_messages` | `makeMessagesToResponsesHandler` | Anthropic → Responses |
+| `/v1/chat/completions` | `openai-codex` + `convert_chat_to_responses` | `makeCodexChatHandler` | Chat → Responses |
 
 Любая другая комбинация — `400` с `reason: endpoint_not_supported`. Обработчик, выбранный в
 `Route`, вызывается из `ServeHTTP`, который перед этим добавляет в ответ `X-Provider` и
@@ -106,6 +110,8 @@ http.ServeMux
 `/v1/embeddings` обслуживается отдельной точкой входа — `Config.ServeEmbeddings(fallback)`:
 модель, чей префикс принадлежит провайдеру с `type: "embeddings"`, идёт в роутер, всё остальное
 передаётся в Copilot-обработчик, поэтому существующий Copilot-путь embeddings не меняется.
+`/v1/images/...` устроен так же — `Config.ServeImages(fallback)`: в роутер уходит только модель
+провайдера `openai-codex`, остальные получают прежний `404`.
 
 Пасс-хендлер работает потоково: стриминговый ответ проксируется построчно с `Flush`, а не
 буферизуется (провайдер вправе держать соединение открытым после терминального события, поэтому
@@ -142,7 +148,9 @@ providers/
 ├── claudecode_response.go сборка Anthropic-ответа из событий CLI
 ├── terminal_*.go        терминальные примитивы по платформам
 ├── adapters/deepseek.go DeepSeekAdapter: MCP namespace → плоские tools, нормализация имён
-└── openai/{oauth,config}.go  OpenAI device flow и хранение токенов
+├── codex.go             подписка OpenAI: пути шлюза, заголовки аккаунта, поток всегда + сборка JSON,
+│                        каталог Codex, конвертер chat → responses
+└── openai/{oauth,config,account}.go  OpenAI device flow, хранение токенов, id аккаунта и refresh по 401
 
 anthropic/               Anthropic-типы, обработчик Copilot, конвертеры
 ├── convert.go           Anthropic ↔ Chat Completions

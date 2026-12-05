@@ -6,7 +6,7 @@
 | Механизм | `auth` | Провайдеры | Кто владеет кредом | Где лежит |
 |---|---|---|---|---|
 | GitHub device flow → Copilot token | `oauth` | `type: "copilot"` | aiproxy | `$COPILOT2API_TOKEN_DIR/credentials.json` |
-| OpenAI device flow (Codex CLI flow) | `oauth` | `type: "responses"` с `provider_id: "openai"` | aiproxy | `$COPILOT2API_TOKEN_DIR/openai-credentials.json` |
+| OpenAI device flow (Codex CLI flow) | `oauth` | `type: "openai-codex"` | aiproxy | `$COPILOT2API_TOKEN_DIR/openai-credentials.json` |
 | Нативный вход Claude Code CLI | `oauth` | `type: "claude-cli"` | сам CLI | `$COPILOT2API_TOKEN_DIR/claude/.credentials.json` |
 | Статический API-ключ | `api_key` | `messages`, `responses`, `chat` | вы | `providers.json` → `api_key` |
 
@@ -64,11 +64,19 @@ POST /oauth/token                          grant_type=authorization_code → acc
 - токены хранятся в `openai-credentials.json` (`0600`);
 - инициализация идёт в фоне при старте (`InitOAuth`), поэтому недоступность OpenAI на старте не
   блокирует остальные провайдеры — в лог пишется предупреждение;
-- `InitOAuth` обслуживает OAuth только этим обработчиком: `provider_id` должен быть `openai`.
+- `InitOAuth` обслуживает любой провайдер `type: "openai-codex"` — один вход годится для всех
+  таких блоков, `provider_id` может быть любым.
 
-После входа провайдер работает как обычный Responses-провайдер: токен подставляется в
-`Authorization: Bearer` при каждом запросе, плюс `convert_to_messages: true` даёт ему
-`/v1/messages` через Go-конвертер.
+Дальше провайдер работает на условиях подписки, а не API-платформы:
+
+- запросы идут на шлюз `base_url` (по умолчанию `https://chatgpt.com/backend-api/codex`) по
+  путям без `/v1` — `/responses`, `/models`, `/images/generations`, `/images/edits`;
+- к `Authorization: Bearer` добавляются `chatgpt-account-id` (берётся из токена, это id аккаунта),
+  `originator` и `version` — без них шлюз отвечает `401`;
+- `401` на ещё не истёкший токен считается отзывом: токен обновляется один раз, запрос
+  повторяется;
+- `/v1/messages` и `/v1/chat/completions` — только через конвертеры (`convert_to_messages`,
+  `convert_chat_to_responses`), по умолчанию выключены.
 
 ## 3. Claude по подписке (`claude-cli`, `auth: "oauth"`)
 

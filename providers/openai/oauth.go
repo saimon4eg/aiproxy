@@ -230,13 +230,11 @@ func ParseJWTPayload(jwt string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("invalid JWT format")
 	}
 	payload := parts[1]
-	// Add padding.
-	switch m := len(payload) % 4; m {
-	case 2:
-		payload += "=="
-	case 3:
-		payload += "="
-	}
+	// JWTs use unpadded base64url, but a token produced by some clients arrives
+	// padded. RawURLEncoding rejects padding outright, so strip it instead of
+	// adding it — adding it here made every token whose payload length was not a
+	// multiple of four fail to parse.
+	payload = strings.TrimRight(payload, "=")
 	decoded, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode JWT payload: %w", err)

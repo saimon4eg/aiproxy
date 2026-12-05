@@ -118,6 +118,12 @@ func (c *Config) Route(r *http.Request) (http.Handler, error) {
 
 	// ── Native format → passthrough ──
 	switch {
+	case endpoint == "/v1/responses" && p.Type == TypeOpenAICodex:
+		// Native Responses on the subscription gateway. It forces streaming
+		// upstream, so this handler owns both stream and single-body answers.
+		return p.makeCodexResponsesHandler(), nil
+	case (endpoint == "/v1/images/generations" || endpoint == "/v1/images/edits") && p.Type == TypeOpenAICodex:
+		return p.makeCodexImagesHandler(endpoint), nil
 	case endpoint == "/v1/messages" && p.Type == "messages":
 		return p.makePassthroughHandler(p.upstreamPath("/v1/messages")), nil
 	case endpoint == "/v1/embeddings" && p.Type == "embeddings":
@@ -138,6 +144,14 @@ func (c *Config) Route(r *http.Request) (http.Handler, error) {
 	switch {
 	case endpoint == "/v1/messages" && p.Type == "responses" && p.ConvertToMessages:
 		return p.makeMessagesToResponsesHandler(), nil
+	case endpoint == "/v1/messages" && p.Type == TypeOpenAICodex && p.ConvertToMessages:
+		// Same Anthropic→Responses converter; upstreamPath already points it at
+		// the gateway's root-level /responses instead of /v1/responses.
+		return p.makeMessagesToResponsesHandler(), nil
+	case endpoint == "/v1/chat/completions" && p.Type == TypeOpenAICodex && p.ConvertChatToResponses:
+		// The gateway has no chat endpoint, so a chat request is converted to a
+		// Responses call and the answer converted back.
+		return p.makeCodexChatHandler(), nil
 	case endpoint == "/v1/responses" && p.Type == "messages" && p.ConvertToResponses:
 		return p.makeResponsesToAnthropicHandler(), nil
 	case endpoint == "/v1/responses" && p.Type == "claude-cli" && p.ConvertToResponses:
@@ -158,7 +172,8 @@ func (c *Config) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	endpoint := r.URL.Path
 
 	switch endpoint {
-	case "/v1/messages", "/v1/responses", "/v1/chat/completions", "/v1/embeddings":
+	case "/v1/messages", "/v1/responses", "/v1/chat/completions", "/v1/embeddings",
+		"/v1/images/generations", "/v1/images/edits":
 		handler, err := c.Route(r)
 		if err != nil {
 			writeError(w, endpoint, http.StatusBadRequest, err.Error())
@@ -214,6 +229,37 @@ func (c *Config) ServeEmbeddings(fallback http.Handler) http.Handler {
 		}
 		if fallback == nil {
 			writeError(w, r.URL.Path, http.StatusBadRequest, "unknown model: "+meta.Model)
+			return
+		}
+		fallback.ServeHTTP(w, r)
+	})
+}
+
+// ServeImages dispatches POST /v1/images/... to a provider that serves images
+// natively (the OpenAI subscription gateway) when the request's model prefix
+// belongs to one, and hands every other request to fallback untouched — so a
+// deployment without such a provider keeps answering exactly as before.
+func (c *Config) ServeImages(fallback http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUpstreamBody))
+		if err != nil {
+			writeError(w, r.URL.Path, http.StatusRequestEntityTooLarge, "read request body: "+err.Error())
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+
+		var meta struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &meta)
+
+		if p := c.FindProvider(meta.Model); p != nil && p.Type == TypeOpenAICodex {
+			c.ServeHTTP(w, r)
+			return
+		}
+		if fallback == nil {
+			writeError(w, r.URL.Path, http.StatusNotFound, "unknown model: "+meta.Model)
 			return
 		}
 		fallback.ServeHTTP(w, r)
@@ -594,6 +640,13 @@ func (p *ProviderConfig) makeMessagesToResponsesHandler() http.Handler {
 			return
 		}
 
+		if p.Type == TypeOpenAICodex {
+			// The subscription gateway refuses a non-streaming request, so the
+			// upstream call always streams; a non-stream client gets that stream
+			// assembled below.
+			responsesReq.Stream = true
+		}
+
 		reqBody, err := json.Marshal(responsesReq)
 		if err != nil {
 			writeError(w, r.URL.Path, http.StatusInternalServerError, "failed to marshal request")
@@ -670,6 +723,11 @@ func (p *ProviderConfig) makeMessagesToResponsesHandler() http.Handler {
 					flusher := w.(http.Flusher)
 					flusher.Flush()
 				}
+				if p.Type == TypeOpenAICodex && isTerminalResponsesEvent(sev.Type) {
+					// The gateway can keep the socket open after its terminal
+					// event; waiting for EOF would stall a finished stream.
+					return
+				}
 			}
 			return
 		}
@@ -693,6 +751,24 @@ func (p *ProviderConfig) makeMessagesToResponsesHandler() http.Handler {
 			w.WriteHeader(resp.StatusCode)
 			w.Write(respBody)
 			return
+		}
+
+		if p.Type == TypeOpenAICodex && looksLikeSSE(respBody) {
+			// The gateway answers with a stream even though this client asked for
+			// one body; rebuild the result object from it.
+			agg := &codexAggregator{}
+			if err := drainCodexSSE(bytes.NewReader(respBody), agg); err != nil {
+				logger.Error("failed to read upstream stream", "error", err)
+				writeError(w, r.URL.Path, http.StatusBadGateway, "failed to read upstream stream")
+				return
+			}
+			assembled, aerr := agg.result()
+			if aerr != nil {
+				logger.Error("failed to assemble upstream stream", "error", aerr)
+				writeError(w, r.URL.Path, http.StatusBadGateway, aerr.Error())
+				return
+			}
+			respBody = assembled
 		}
 
 		var result anthropic.ResponsesResult
@@ -903,6 +979,11 @@ func (p *ProviderConfig) setAuthHeader(req *http.Request) error {
 			// the request carries the OAuth capability in anthropic-beta. Merge
 			// rather than overwrite so the client's own betas survive untouched.
 			addBetaValue(req.Header, anthropicOAuthBeta)
+		}
+		if p.Type == TypeOpenAICodex {
+			// The subscription gateway identifies the caller by account, not
+			// only by bearer token; without these headers every request is 401.
+			p.applyCodexHeaders(req)
 		}
 		return nil
 	}

@@ -98,14 +98,15 @@
     },
     {
       "provider_id": "openai",
-      "name": "OpenAI (OAuth)",
-      "type": "responses",
+      "name": "OpenAI (ChatGPT subscription)",
+      "type": "openai-codex",
       "auth": "oauth",
       "enabled": false,
       "model_prefix": "openai",
+      "base_url": "https://chatgpt.com/backend-api/codex",
       "proxy_host": "host.docker.internal:2080",
-      "convert_to_responses": false,
-      "convert_to_messages": true
+      "convert_to_messages": false,
+      "convert_chat_to_responses": false
     },
     {
       "provider_id": "deepseek",

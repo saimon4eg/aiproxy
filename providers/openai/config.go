@@ -25,6 +25,10 @@ type Config struct {
 	refreshToken string
 	idToken      string
 	expiresAt    time.Time
+	// accountID is the ChatGPT account the tokens belong to. The gateway needs
+	// it as a separate header ("chatgpt-account-id"), and a mismatch between
+	// token and header is rejected, so it is read from the token itself.
+	accountID string
 }
 
 // NewConfig builds a Config with the given proxy.
@@ -156,6 +160,7 @@ func (c *Config) storeTokens(accessToken, refreshToken, idToken string) {
 	c.refreshToken = refreshToken
 	c.idToken = idToken
 	c.expiresAt = expiresAt
+	c.accountID = extractAccountID(idToken, accessToken)
 	c.mu.Unlock()
 
 	creds := storedCreds{
@@ -183,6 +188,7 @@ func (c *Config) loadFromDisk() error {
 	c.refreshToken = creds.RefreshToken
 	c.idToken = creds.IDToken
 	c.expiresAt = time.UnixMilli(creds.ExpiresAt)
+	c.accountID = extractAccountID(creds.IDToken, creds.AccessToken)
 	c.mu.Unlock()
 	return nil
 }

@@ -122,17 +122,18 @@ docker compose up -d
 | Поле | Обязательное | Описание |
 |---|---|---|
 | `provider_id` | да | Уникальный идентификатор провайдера. Используется в `ByID`, `X-Provider` и в адаптерах (`type[sub_type]`). |
-| `type` | да | Транспорт: `copilot`, `messages`, `responses`, `chat`, `embeddings`, `claude-cli`. |
+| `type` | да | Транспорт: `copilot`, `messages`, `responses`, `chat`, `embeddings`, `claude-cli`, `openai-codex`. |
 | `sub_type` | нет | Подтип для адаптера: ключ регистрации `"type[sub_type]"`, fallback на `"type"`. |
 | `auth` | нет | `oauth` или `api_key`. Отсутствует — считается `api_key`. |
 | `enabled` | да | `true` — провайдер активен. Выключенный провайдер запоминается: запрос на его префикс получает `reason: provider_disabled`, а не `unknown_model`. |
 | `model_prefix` | да | Префикс ID моделей этого провайдера (`deepseek` → `deepseek-v4-pro`). Не может начинаться с `copilot-` и не может повторяться. |
-| `base_url` | зависит | Upstream URL. Обязателен для `messages`, `responses`, `chat`. Для `claude-cli` по умолчанию `https://api.anthropic.com`. |
+| `base_url` | зависит | Upstream URL. Обязателен для `messages`, `responses`, `chat`. Для `claude-cli` по умолчанию `https://api.anthropic.com`, для `openai-codex` — `https://chatgpt.com/backend-api/codex`. |
 | `api_key` | зависит | Ключ статической авторизации. Взаимоисключается с `auth: "oauth"`. |
 | `proxy_host` | нет | Прокси для всего трафика провайдера: инференс, OAuth, запрос каталога моделей. Без схемы — `http://`. Задан, но недоступен — провайдер не работает (fallback на прямое соединение отсутствует). |
 | `models` | нет | Статический каталог моделей. Если не задан, `GET /v1/models` запрашивается у `base_url + "/models"`. Для `claude-cli` статический список нужен: у CLI нет своего эндпоинта каталога. |
 | `convert_to_responses` | нет | `type: "messages"` или `type: "claude-cli"`: обслуживать `/v1/responses` через Go-конвертер Responses → Messages. |
-| `convert_to_messages` | нет | `type: "responses"` или `type: "chat"`: обслуживать `/v1/messages` через Go-конвертер Anthropic → Responses или Anthropic → Chat. |
+| `convert_to_messages` | нет | `type: "responses"`, `"chat"` или `"openai-codex"`: обслуживать `/v1/messages` через Go-конвертер Anthropic → Responses или Anthropic → Chat. |
+| `convert_chat_to_responses` | нет | Только `openai-codex`: обслуживать `/v1/chat/completions` через конвертер Chat → Responses. У шлюза подписки своего чат-эндпоинта нет, без этого флага `chat/completions` для таких моделей — `endpoint_not_supported`. |
 | `auth_header` | нет | Только `type: "messages"` при `api_key`: `x-api-key` (по умолчанию) или `bearer`. |
 | `api_prefix` | нет | Префикс API у upstream вместо `/v1` (например `/v4` у Z.ai). Для `claude-cli` не поддерживается: CLI всегда зовёт `/v1/messages`. |
 | `disable_keepalive` | нет | Отключить HTTP keep-alive у провайдера — обходной путь для upstream-багов с HTTP/2. |
@@ -143,6 +144,8 @@ docker compose up -d
 | `command` | нет | Только `claude-cli`: путь к бинарю Claude Code. По умолчанию `CLAUDE_CLI_PATH`, затем `claude` в `PATH`, затем типовые каталоги установки. |
 | `read_idle_seconds` | нет | Только `claude-cli`: сколько секунд молчания допустимо до отказа от хода (по умолчанию 180). Это пауза, а не бюджет: пока идут дельты, генерация не обрывается. |
 | `claude_config_dir` | нет | Только `claude-cli`: каталог, где CLI держит свой вход (`CLAUDE_CONFIG_DIR`). По умолчанию `<каталог токенов>/claude`. |
+| `client_version` | нет | Только `openai-codex`: версия Codex-клиента для заголовка `version` и параметра `client_version` в запросе каталога. Шлюз выбирает по ней схему ответа. По умолчанию — встроенное значение. |
+| `originator` | нет | Только `openai-codex`: значение заголовка `originator`. По умолчанию `codex_cli_rs`, как у официального CLI. Свой `originator` клиента не перезаписывается. |
 
 Валидация выполняется при старте и падает громко: неизвестный `type`, отсутствующий
 `model_prefix`, дубли префиксов, `api_key` вместе с `auth: "oauth"`, нераспарсиваемый
@@ -159,6 +162,10 @@ docker compose up -d
 | `chat` | `convert_to_messages: true` | — | нативно | — |
 | `embeddings` | — | — | — | нативно |
 | `claude-cli` | нативно (через CLI) | `convert_to_responses: true` | — | — |
+| `openai-codex` | `convert_to_messages: true` | нативно | `convert_chat_to_responses: true` | — |
+
+`openai-codex` дополнительно обслуживает `/v1/images/generations` и `/v1/images/edits` —
+нативно, без конвертации. Для остальных типов этих эндпоинтов нет (как и раньше).
 
 Неподдерживаемая комбинация — это `400` с `reason: endpoint_not_supported`, а не пустой ответ.
 `/v1/models` показывает у каждой модели набор `supported_endpoints`, собранный из `type` и
@@ -283,6 +290,57 @@ CLI**, запущенный как модель-клиент на один за�
 Как это устроено внутри, что именно отключено у CLI, какие ограничения у формата и почему
 такая схема корректна с точки зрения правил Anthropic —
 [`docs/claude-cli.md`](docs/claude-cli.md).
+
+## OpenAI по подписке (`openai-codex`)
+
+Провайдер `type: "openai-codex"` использует **подписку ChatGPT**, а не ключ платформы.
+Вход — device flow на `auth.openai.com`; токены лежат в `<каталог токенов>/openai-credentials.json`
+и обновляются сами.
+
+Подписка и API-платформа — разные продукты с разными токенами: токен подписки принимает только
+шлюз `https://chatgpt.com/backend-api/codex`, а `api.openai.com` отвечает на него отказом.
+Поэтому это отдельный `type`, а не `responses` с oauth: провайдер `type: "responses"` с
+`api_key` продолжает работать как обычно, и наоборот.
+
+Что обслуживается нативно (пути от корня `base_url`, без `/v1`):
+
+| Эндпоинт | Что делает |
+|---|---|
+| `POST /v1/responses` | генерация; шлюз принимает только потоковые запросы, поэтому поток запрашивается всегда, а клиенту без `stream` ответ собирается в один JSON |
+| `GET /v1/models` | динамический каталог со шлюза: имя, окно контекста, модальности (текст/картинки), уровни reasoning; скрытые модели и недоступные через API отбрасываются |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | генерация и правка картинок, без конвертации |
+
+`/v1/chat/completions` и `/v1/messages` — только через конвертеры, и только если включены
+`convert_chat_to_responses` / `convert_to_messages`. По умолчанию выключены.
+
+```jsonc
+{
+  "provider_id": "openai",
+  "name": "OpenAI (ChatGPT subscription)",
+  "type": "openai-codex",
+  "auth": "oauth",
+  "enabled": true,
+  "model_prefix": "openai",
+  "base_url": "https://chatgpt.com/backend-api/codex",
+  "proxy_host": "host.docker.internal:2080"
+}
+```
+
+Модели видны как `openai-<slug>`, например `openai-gpt-6-luna`. Картиночные модели в каталоге
+шлюза не перечисляются — их можно закрепить статическим списком:
+
+```jsonc
+"models": [
+  { "id": "gpt-image-2", "name": "GPT Image 2", "capabilities": { "type": "image" } }
+]
+```
+
+Чего у подписки нет: эмбеддингов, чтения/отмены ответа по id, подсчёта токенов запроса.
+Векторизация у OpenAI — это API-платформа и оплата по токенам, поэтому она делается отдельным
+провайдером (`type: "embeddings"` с `api_key`), а не этим типом.
+
+Если шлюз ответил `401` на ещё «живой» по часам токен (токен отозван или провернулся),
+провайдер один раз обновляет токен и повторяет запрос.
 
 ## Прокси
 
