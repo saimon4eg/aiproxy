@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,8 +79,13 @@ type admission struct {
 	// upstreamFailure is the transport error when the relay could not reach the
 	// upstream at all.
 	upstreamFailure string
-	done            chan struct{}
-	closed          bool
+	// upstreamHeader is the first attempt's response headers. A refusal has to be
+	// described from them: the status says what happened, the quota windows say
+	// which limit ran out and when it resets, and Retry-After says how long the
+	// client should wait before it tries again.
+	upstreamHeader http.Header
+	done           chan struct{}
+	closed         bool
 }
 
 // maxUpstreamBody bounds what the relay will read from the CLI. Anthropic's own
@@ -335,14 +341,14 @@ func (a *admission) forward(w http.ResponseWriter, r *http.Request, path string,
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		a.recordUpstream(http.StatusBadGateway, err.Error())
+		a.recordUpstream(http.StatusBadGateway, err.Error(), nil)
 		a.record(&admittedResponse{Status: http.StatusBadGateway, Header: http.Header{}, Complete: false})
 		writeAnthropicError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()
 
-	a.recordUpstream(resp.StatusCode, "")
+	a.recordUpstream(resp.StatusCode, "", resp.Header)
 
 	streaming := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 	copyAdmissionHeaders(w.Header(), resp.Header)
@@ -360,11 +366,15 @@ func (a *admission) forward(w http.ResponseWriter, r *http.Request, path string,
 			// it is closed, and a.record() is what unblocks the request handler.
 			// Signalling first would let the summary be emitted with zero tokens.
 			_ = resp.Body.Close()
+			// Complete describes the capture, not the verdict: the whole body was
+			// read, so a refusal is a complete answer that merely carries an error
+			// status. Conflating the two made every 4xx/5xx read as truncated, and
+			// the host was told a good answer had broken.
 			a.record(&admittedResponse{
 				Status:   resp.StatusCode,
 				Header:   resp.Header.Clone(),
 				Body:     payload,
-				Complete: resp.StatusCode < 400,
+				Complete: true,
 			})
 		}
 		return
@@ -425,11 +435,14 @@ func (a *admission) forward(w http.ResponseWriter, r *http.Request, path string,
 // recordUpstream publishes the first attempt's status the moment the relay knows
 // it. Only the first attempt counts: a later (denied) attempt never changes what
 // the upstream said about this generation.
-func (a *admission) recordUpstream(status int, failure string) {
+func (a *admission) recordUpstream(status int, failure string, header http.Header) {
 	a.mu.Lock()
 	if a.upstream == 0 {
 		a.upstream = status
 		a.upstreamFailure = failure
+		if header != nil {
+			a.upstreamHeader = header.Clone()
+		}
 	}
 	a.mu.Unlock()
 }
@@ -444,6 +457,16 @@ func (a *admission) upstreamStatus() (int, string, bool) {
 		return 0, "", false
 	}
 	return a.upstream, a.upstreamFailure, true
+}
+
+// upstreamHeaders returns the first attempt's response headers. The status alone
+// says a generation was refused, but not why or for how long: the quota windows
+// name the limit that ran out and its reset, and Retry-After is the delay the
+// upstream itself asked for.
+func (a *admission) upstreamHeaders() http.Header {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.upstreamHeader
 }
 
 // record stores the answer and releases the waiter exactly once.
@@ -489,6 +512,171 @@ func copyAdmissionHeaders(dst, src http.Header) {
 			dst.Add(key, value)
 		}
 	}
+}
+
+// refusalMessage describes an upstream refusal so that whoever reads the client's
+// error learns what happened and when it may try again — instead of being told
+// the answer arrived broken, which it did not.
+//
+// The provider name is the one this route is configured with, not a vendor baked
+// into the wording: a refusal on a non-Anthropic route must never be reported as
+// an Anthropic one. The explanation is the upstream's own, taken from the quota
+// headers it sent when it sent any; the transport error or the upstream's words
+// stand in when it did not.
+func refusalMessage(provider string, status int, header http.Header, upstreamWords string) string {
+	if provider == "" {
+		provider = "upstream"
+	}
+	detail := refusalHint(header)
+	if detail == "" {
+		detail = strings.TrimSpace(upstreamWords)
+	}
+	message := fmt.Sprintf("%s refused this request: status %d", provider, status)
+	if detail != "" {
+		message += " — " + detail
+	}
+	return message
+}
+
+// refusalError builds the error a client receives for an upstream refusal: the
+// status it must retry on, the machine code, the upstream's own delay, and a
+// message that names the route.
+//
+// It is the single place where a refusal is classified, so every path that
+// reports one (before the stream commits, after it commits, and when the relay
+// knows the status before the child has said anything) tells the client the same
+// thing about the same answer.
+func refusalError(provider string, status int, header http.Header, upstreamWords string) claudeStatusError {
+	if throttlingUnderAuthStatus(status, upstreamWords) {
+		return claudeStatusError{
+			Status:  http.StatusServiceUnavailable,
+			Message: throttlingMessage(provider, status, header),
+			Code:    "upstream_throttled",
+			Header:  retryAfterHeader(header),
+		}
+	}
+	return claudeStatusError{
+		Status:  status,
+		Message: refusalMessage(provider, status, header, upstreamWords),
+		Code:    "upstream_refused",
+		Header:  retryAfterHeader(header),
+	}
+}
+
+// throttlingPhrases are the words a throttled upstream uses when it refuses a
+// generation without anything being wrong with the account. They are matched
+// case-insensitively against the upstream's own text.
+var throttlingPhrases = []string{
+	"temporarily limiting",
+	"temporarily limited",
+	"not your usage limit",
+}
+
+// throttlingUnderAuthStatus reports whether an authentication refusal is really
+// upstream throttling.
+//
+// Anthropic refuses a throttled generation with 401 and says so in words while
+// the credential is fine — measured: the same token answered 200 milliseconds
+// earlier, and the quota headers of that answer were `allowed` with utilization
+// nowhere near its limit. Passing 401 through is what loses the turn: a host
+// reads the auth class as terminal and stops instead of retrying. The class is
+// therefore decided by what the upstream said, and only for auth statuses —
+// anything else keeps its own status.
+func throttlingUnderAuthStatus(status int, upstreamWords string) bool {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return false
+	}
+	lowered := strings.ToLower(upstreamWords)
+	for _, phrase := range throttlingPhrases {
+		if strings.Contains(lowered, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// throttlingMessage describes a throttled refusal in machine terms.
+//
+// It carries no upstream prose on purpose: the phrase "usage limit" inside a
+// denial of a limit is read by hosts as a billing verdict and ends the turn,
+// which is exactly the failure this classification exists to avoid. Only the
+// upstream's delay survives, because it is the one thing the client must act on.
+func throttlingMessage(provider string, upstreamStatus int, header http.Header) string {
+	if provider == "" {
+		provider = "upstream"
+	}
+	message := fmt.Sprintf("upstream_throttled: %s is temporarily throttling requests; retry shortly (upstream status %d)",
+		provider, upstreamStatus)
+	if seconds, ok := headerInt(header.Get("Retry-After")); ok && seconds > 0 {
+		message += fmt.Sprintf("; retry after %ds", seconds)
+	}
+	return message
+}
+
+// refusalHint turns the upstream's rate-limit headers into one actionable line.
+//
+// Only headers that are actually present are reported: an upstream from another
+// vendor, or one that merely refused, sends none of these and gets no hint at
+// all rather than a confident claim about a limit that does not exist. The 5-hour
+// window is checked first because it is the one that reopens soonest, and its
+// reset is printed as a clock time; a 7-day reset is days away and needs the date.
+func refusalHint(header http.Header) string {
+	for _, window := range []struct {
+		key    string
+		label  string
+		layout string
+	}{
+		{"5h", "5-hour", "15:04 UTC"},
+		{"7d", "7-day", "2006-01-02 15:04 UTC"},
+	} {
+		prefix := "anthropic-ratelimit-unified-" + window.key
+		if !strings.EqualFold(strings.TrimSpace(header.Get(prefix+"-status")), "rejected") {
+			continue
+		}
+		hint := window.label + " limit reached"
+		if reset, ok := headerUnixTime(header.Get(prefix + "-reset")); ok {
+			hint += ", resets at " + reset.UTC().Format(window.layout)
+		}
+		return hint
+	}
+	if seconds, ok := headerInt(header.Get("Retry-After")); ok && seconds > 0 {
+		return fmt.Sprintf("retry after %ds", seconds)
+	}
+	return ""
+}
+
+// retryAfterHeader carries the upstream's own delay into the refusal envelope.
+//
+// The value is forwarded verbatim rather than re-derived: the header is allowed to
+// be an HTTP date as well as a count of seconds, and a client that is not told how
+// long to wait retries at once — which is how one throttle becomes a chain of
+// failed attempts inside a window that is still counting down.
+func retryAfterHeader(header http.Header) http.Header {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if value == "" {
+		return nil
+	}
+	return http.Header{"Retry-After": []string{value}}
+}
+
+func headerInt(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func headerUnixTime(raw string) (time.Time, bool) {
+	seconds, ok := headerInt(raw)
+	if !ok || seconds <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(seconds), 0), true
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, message string) {

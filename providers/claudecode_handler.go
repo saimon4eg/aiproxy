@@ -30,6 +30,12 @@ type claudeStatusError struct {
 	// Code names the cause in machine terms. It is what a client is told when the
 	// status can no longer be sent; the prose stays in the log.
 	Code string
+	// Header carries the response headers the client still needs while the status
+	// can be sent — Retry-After above all. A host that is not told how long to
+	// wait retries at once and spends its whole attempt budget inside a window the
+	// upstream is still counting down. It is an allowlist, not a copy of the
+	// upstream answer.
+	Header http.Header
 }
 
 func (e claudeStatusError) Error() string { return e.Message }
@@ -65,8 +71,9 @@ func (p *ProviderConfig) makeClaudeCLIHandler() http.Handler {
 		sseStarted := false
 		if err := p.serveClaudeRequest(w, r, &request, &sseStarted); err != nil {
 			status := http.StatusInternalServerError
+			var passthrough http.Header
 			if typed, ok := err.(claudeStatusError); ok {
-				status = typed.Status
+				status, passthrough = typed.Status, typed.Header
 			}
 			slog.Error("claude-cli request failed",
 				"provider", p.ProviderID, "status", status, "error", err)
@@ -84,9 +91,30 @@ func (p *ProviderConfig) makeClaudeCLIHandler() http.Handler {
 				writeStreamError(w, status, clientMessage(err))
 				return
 			}
+			// Retry-After has to be set before the status commits: it is the only
+			// signal that keeps the host from spending its retries inside a window
+			// the upstream is still counting down.
+			for key, values := range passthrough {
+				w.Header()[key] = values
+			}
 			writeAnthropicError(w, status, err.Error())
 		}
 	})
+}
+
+// providerLabel names this route the way providers.json does. It is read from
+// config rather than hardcoded, so a refusal on a non-Anthropic route is never
+// described as an Anthropic one.
+func (p *ProviderConfig) providerLabel() string {
+	if p != nil {
+		if name := strings.TrimSpace(p.Name); name != "" {
+			return name
+		}
+		if id := strings.TrimSpace(p.ProviderID); id != "" {
+			return id
+		}
+	}
+	return "upstream"
 }
 
 // clientMessage is what a client is told once the status can no longer be sent.
@@ -218,11 +246,7 @@ func (p *ProviderConfig) serveClaudeRequest(w http.ResponseWriter, r *http.Reque
 				*sseStarted = true
 				return nil
 			}
-			detail := "upstream status " + strconv.Itoa(status)
-			if failure != "" {
-				detail += " (" + failure + ")"
-			}
-			return claudeStatusError{Status: status, Message: "upstream refused this generation: " + detail, Code: "upstream_refused"}
+			return refusalError(p.providerLabel(), status, relay.upstreamHeaders(), failure)
 		}
 	}
 
@@ -246,11 +270,14 @@ func (p *ProviderConfig) serveClaudeRequest(w http.ResponseWriter, r *http.Reque
 			// opaque 500: the upstream's own status, when the relay saw one, is
 			// the cause, and a gateway failure is what everything else is.
 			if status, failure, known := relay.upstreamStatus(); known && status >= 400 {
-				detail := "upstream status " + strconv.Itoa(status)
-				if failure != "" {
-					detail += " (" + failure + ")"
+				refusal := refusalError(p.providerLabel(), status, relay.upstreamHeaders(), failure)
+				// The read error is our own wording and says where the turn
+				// stopped; it never reaches the client as upstream prose.
+				refusal.Message += ": " + readErr.Error()
+				if refusal.Code == "upstream_refused" {
+					refusal.Code = "upstream_failed"
 				}
-				return claudeStatusError{Status: status, Message: detail + ": " + readErr.Error(), Code: "upstream_failed"}
+				return refusal
 			}
 			return claudeStatusError{Status: http.StatusGatewayTimeout, Message: readErr.Error(), Code: "native_stream_failed"}
 		}
@@ -391,26 +418,37 @@ func (p *ProviderConfig) serveClaudeRequest(w http.ResponseWriter, r *http.Reque
 		captured = relay.wait(idle)
 	}
 	if captured != nil {
-		if !captured.Complete || captured.Status >= 400 {
-			used, denied := relay.stats()
-			detail := fmt.Sprintf("first upstream attempt: status %d", captured.Status)
-			if !captured.Complete {
-				detail += ", capture incomplete"
+		// A refusal the upstream stated is a complete answer, not a broken one.
+		// It reports its own status so the host retries on it, and it carries the
+		// upstream's own explanation and delay. Calling it "incomplete" described
+		// a healthy relay as a corrupt one and sent every reader after the wrong
+		// bug.
+		if captured.Status >= 400 {
+			// The child's own words describe the refusal best; when it said
+			// nothing (a transport error, or a refusal before any event), the
+			// relay's error is the only explanation there is, and dropping it
+			// left the client with a bare status.
+			words := result.nativeError
+			if strings.TrimSpace(words) == "" {
+				if _, failure, known := relay.upstreamStatus(); known {
+					words = failure
+				}
 			}
-			if used {
-				detail += fmt.Sprintf(", subsequent attempts denied: %d", denied)
+			return refusalError(p.providerLabel(), captured.Status, captured.Header, words)
+		}
+		// A 200 the upstream cut short has no status of its own to report, so it
+		// is a gateway failure — which is a retryable class for the host, unlike
+		// an answer that merely mentions a problem in prose.
+		if !captured.Complete {
+			_, denied := relay.stats()
+			detail := fmt.Sprintf("first upstream attempt: status %d", captured.Status)
+			if denied > 0 {
+				detail += fmt.Sprintf(", further attempts denied: %d", denied)
 			}
 			if result.nativeError != "" {
 				detail += ": " + result.nativeError
 			}
-			// A 200 the upstream cut short has no status of its own to report, so
-			// it is a gateway failure — which is a retryable class for the host,
-			// unlike an answer that merely mentions a problem in prose.
-			status := captured.Status
-			if status < 400 {
-				status = http.StatusBadGateway
-			}
-			return claudeStatusError{Status: status, Message: "incomplete upstream response (" + detail + ")", Code: "incomplete_upstream_response"}
+			return claudeStatusError{Status: http.StatusBadGateway, Message: "incomplete upstream response (" + detail + ")", Code: "incomplete_upstream_response"}
 		}
 	}
 
